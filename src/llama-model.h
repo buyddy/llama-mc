@@ -1037,7 +1037,7 @@ struct llama_model {
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 
-    // which tensors can be prefetched - driven by TENSOR_READ_LAZY
+    // Disk-backed expert weights and lazy tensors whose pages can be prefetched
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
     // statically allocated context for assigning

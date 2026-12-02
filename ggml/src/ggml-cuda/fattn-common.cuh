@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "turbo4.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
@@ -176,6 +177,41 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
             sum += k * ((const float *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
 #endif // V_DOT2_F32_F16_AVAILABLE
         }
+    }
+
+    return sum;
+}
+
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_0(
+    const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+    // intel-mac-cuda: ToshLLM turbo4 K (rotated domain; Q was rotated by the graph). Same layout as the f8_e4m3
+    // path: each thread takes 4 consecutive values per step, Q held as half (or float) in registers.
+    const block_turbo4_0 * K_t = (const block_turbo4_0 *) K_c;
+    GGML_UNUSED(Q_q8);
+    GGML_UNUSED(Q_ds_v);
+
+    float sum = 0.0f;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads*4) {
+        const int e  = k_KQ_0 + (threadIdx.x % nthreads)*4;   // multiple of 4
+        const block_turbo4_0 * b = K_t + e / QK_TURBO4;
+        const int i  = e % QK_TURBO4;
+        uint16_t q;
+        ggml_cuda_memcpy_1<sizeof(q)>(&q, b->qs + i/2);
+        const float d = __half2float(b->norm);
+        float part = 0.0f;
+#pragma unroll
+        for (int k_KQ_1 = 0; k_KQ_1 < 4; ++k_KQ_1) {
+            const float k = turbo4_centroids[(q >> (4*k_KQ_1)) & 0xF];
+#ifdef V_DOT2_F32_F16_AVAILABLE
+            part += k * __half2float(((const half *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
+#else
+            part += k * ((const float *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
+#endif // V_DOT2_F32_F16_AVAILABLE
+        }
+        sum += d * part;
     }
 
     return sum;
@@ -923,6 +959,32 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     }
 }
 
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
+    // intel-mac-cuda: ToshLLM turbo4 V (rotated domain; the graph un-rotates the attention output)
+    static_assert(ne == 4, "turbo4 V is read 4 values at a time");
+    const block_turbo4_0 * b = (const block_turbo4_0 *) vx + i0 / QK_TURBO4;
+    const int i = i0 % QK_TURBO4;
+    uint16_t q;
+    ggml_cuda_memcpy_1<sizeof(q)>(&q, b->qs + i/2);
+    const float d = __half2float(b->norm);
+    if constexpr (std::is_same_v<T, half>) {
+#ifdef FP16_AVAILABLE
+        ((half2 *) dst)[0] = make_half2(turbo4_centroids[(q >>  0) & 0xF]*d, turbo4_centroids[(q >>  4) & 0xF]*d);
+        ((half2 *) dst)[1] = make_half2(turbo4_centroids[(q >>  8) & 0xF]*d, turbo4_centroids[(q >> 12) & 0xF]*d);
+#else
+        NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+    } else if constexpr (std::is_same_v<T, float>) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            ((float *) dst)[l] = turbo4_centroids[(q >> (4*l)) & 0xF]*d;
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "bad type");
+    }
+}
+
 template <ggml_type type_K, int D, int nthreads>
 constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     if constexpr (type_K == GGML_TYPE_F16) {
@@ -941,6 +1003,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_TURBO4_0) {
+        return vec_dot_fattn_vec_KQ_turbo4_0<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -965,6 +1029,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_TURBO4_0) {
+        return dequantize_V_turbo4_0<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;

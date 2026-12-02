@@ -1,0 +1,9 @@
+build/*
+!build/*.sh
+!build/tinycc
+libtinynv/build/
+libtinynv/third_party
+cuda-13
+*.fatbin
+*.cu.cpp
+*.dSYM/

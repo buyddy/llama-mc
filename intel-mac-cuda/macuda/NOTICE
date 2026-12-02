@@ -1,0 +1,14 @@
+This directory retains the MIT licenses and copyright notices for
+macuda and the tinygrad work on which it builds.
+
+macuda — https://github.com/Davinchy/macuda
+See LICENSE for its copyright and permission notice.
+
+tinygrad — https://github.com/tinygrad/tinygrad
+Copyright (c) 2024, the tiny corp
+libtinynv is a C port of the userspace NVIDIA driver in
+tinygrad/runtime/ops_nv.py. See LICENSE.tinygrad for its permission notice.
+
+The build retrieves headers from NVIDIA open-gpu-kernel-modules and
+the NVIDIA CUDA Toolkit under their respective licenses. The separate
+intel-mac-cuda installer obtains NVIDIA firmware.

@@ -1,3 +1,4 @@
+#include <atomic>
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-backend.h"
@@ -1116,6 +1117,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_GATED_DELTA_NET: {
                 split_state = handle_gated_delta_net(src_ss);
             } break;
+            case GGML_OP_TURBO_WHT: {
+                // the rotation stays inside each group of a row, so rows split but ne0 cannot
+                GGML_ASSERT(tensor->src[1] == nullptr || src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                split_state = handle_per_row(src_ss);
+            } break;
             case GGML_OP_LIGHTNING_INDEXER: {
                 split_state = handle_lightning_indexer(src_ss);
             } break;
@@ -2072,7 +2078,13 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     }
 }
 
+extern "C" GGML_API std::atomic<uint64_t> * ggml_backend_meta_pass_counter(void) {
+    static std::atomic<uint64_t> passes{0};
+    return &passes;
+}
+
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    ggml_backend_meta_pass_counter()->fetch_add(1, std::memory_order_relaxed);
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;

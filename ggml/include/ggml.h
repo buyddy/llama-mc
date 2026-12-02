@@ -260,7 +260,13 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_TQ3_1S  = 46, // TurboQuant 3-bit weight: WHT-rotated 8-level Lloyd-Max, block_size=32
+        GGML_TYPE_TQ4_1S  = 47, // TurboQuant 4-bit weight: WHT-rotated 16-level Lloyd-Max, block_size=32
+        // KV cache only, never written to a file, so they stay clear of the ids upstream hands out
+        GGML_TYPE_TURBO2_0 = 144, // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant
+        GGML_TYPE_TURBO3_0 = 145, // TurboQuant 3-bit KV cache: WHT + 3-bit PolarQuant
+        GGML_TYPE_TURBO4_0 = 146, // TurboQuant 4-bit KV cache: WHT + 4-bit PolarQuant
+        GGML_TYPE_COUNT = 147,
     };
 
     // [TAG_GGML_PREC]
@@ -435,6 +441,7 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_TURBO_WHT,
         GGML_OP_COUNT,
     };
 
@@ -2233,6 +2240,13 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             int                   k);
+
+    GGML_API struct ggml_tensor * ggml_turbo_wht(
+            struct ggml_context * ctx,
+            struct ggml_tensor * a,
+            int direction,
+            int group_size,
+            struct ggml_tensor * scale);
 
     GGML_API struct ggml_tensor * ggml_arange(
             struct ggml_context * ctx,

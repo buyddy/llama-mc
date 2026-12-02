@@ -2173,7 +2173,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    ml.init_mappings(params.load_mode != LLAMA_LOAD_MODE_MMAP_ON_DEMAND, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2232,6 +2232,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                     }
                     bufs.emplace_back(buf);
+                }
+            }
+
+            if (params.load_mode == LLAMA_LOAD_MODE_MMAP_ON_DEMAND && ggml_backend_buft_is_host(buft)) {
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                    can_prefetch.insert(t);
                 }
             }
         } else {

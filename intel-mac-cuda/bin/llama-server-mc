@@ -1,0 +1,329 @@
+#!/bin/sh
+# llama-server-mc: drop-in llama-server for apps that let you pick an external llama-server binary (e.g. ToshLLM's
+# "External llama-server path"). Runs llama.cpp with CUDA as a dynamic backend (libggml-cuda.so, built with
+# macuda's shims) on an NVIDIA GPU through TinyGPUCompat.kext and tinygpu-fw-server.
+#
+# Default engine: the combined build (tools/build_engine_combined.sh: ToshLLM patches + Metal + CUDA plugins).
+#
+# Environment (all optional):
+#   IMC_ENGINE          folder with llama-server + libggml-*.dylib/.so   (default: this script's folder if it has llama-server, else ~/Library/Developer/intel-mac-cuda-build/engine-combined)
+#   IMC_POWER           fw-server startup power mode: default|limit|lock  (default: default)
+#   IMC_BIN_DIR         folder for tinygpu-fw-server                      (default: /usr/local/bin)
+#   IMC_FW_SERVER       tinygpu-fw-server binary, started if fw socket isn't live (default: $IMC_BIN_DIR/tinygpu-fw-server)
+#   IMC_FW_TIMEOUT      seconds to wait for tinygpu-fw-server / --stop-gpu-server (default: 30)
+#   TINYNV_FW_DIR       firmware root for a server started by this wrapper (default: /usr/local/share/tinygpu-fw/firmware)
+#   TINYNV_FW_SOCK      fw-server socket path                             (default: /tmp/tinygpu-fw.sock)
+#   IMC_LOG             wrapper log file                                  (default: ~/Library/Logs/intel-mac-cuda/llama-server-mc.log)
+#   IMC_FW_LOG          fw-server log file                                (default: ~/Library/Logs/intel-mac-cuda/fw-server.log)
+#   IMC_KV_FALLBACK     KV-cache type used instead of turbo2/turbo3 when CUDA is in use; turbo4 runs on CUDA (default: turbo4)
+#   IMC_DEVICE          devices used without --device (defaults to LLAMA_ARG_DEVICE or CUDA0; e.g. CUDA0,MTL0 to split,
+#                       MTL0 for the AMD GPU only, where turbo* KV types stay available)
+#   TOSH_FA_AMD         ToshLLM's flash-attention kernel for AMD GPUs on Metal (default here: 1)
+set -u
+BUILD_DEFAULT="$HOME/Library/Developer/intel-mac-cuda-build"
+launcher=$0
+while [ -L "$launcher" ]; do
+  target=$(readlink "$launcher")
+  case "$target" in
+    /*) launcher=$target ;;
+    *) launcher=$(dirname "$launcher")/$target ;;
+  esac
+done
+HERE=$(CDPATH= cd -- "$(dirname "$launcher")" && pwd -P)
+# the engine next to this script (engine folders carry a copy), else the default build output
+if [ -x "$HERE/llama-server" ]; then ENGINE=${IMC_ENGINE:-$HERE}
+else ENGINE=${IMC_ENGINE:-$BUILD_DEFAULT/engine-combined}; fi
+
+BIN_DIR=${IMC_BIN_DIR:-/usr/local/bin}
+FW_SERVER=${IMC_FW_SERVER:-$BIN_DIR/tinygpu-fw-server}
+
+PWR=${IMC_POWER:-default}
+FW_SOCK=${TINYNV_FW_SOCK:-/tmp/tinygpu-fw.sock}
+FW_TIMEOUT=${IMC_FW_TIMEOUT:-30}
+LOG=${IMC_LOG:-$HOME/Library/Logs/intel-mac-cuda/llama-server-mc.log}
+FW_LOG=${IMC_FW_LOG:-$HOME/Library/Logs/intel-mac-cuda/fw-server.log}
+KVF=${IMC_KV_FALLBACK:-turbo4}
+DEV=${IMC_DEVICE:-${LLAMA_ARG_DEVICE:-CUDA0}}
+log() {
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+  { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; } 2>/dev/null || true
+}
+warn_missing_bin() {
+  msg="llama-server-mc: $1 not found in $(dirname "$2"); run tools/install.sh (or set IMC_BIN_DIR / IMC_FW_SERVER)"
+  log "$msg"
+  echo "$msg" >&2
+}
+
+# --version / --help / --gpu-status / --stop-gpu-server must answer quickly without starting llama-server or booting the GPU
+case "${1:-}" in
+  --version|--help|-h)
+    exec "$ENGINE/llama-server" "$@"
+    ;;
+  --gpu-status)
+    shift
+    if [ ! -x "$FW_SERVER" ]; then
+      warn_missing_bin "tinygpu-fw-server" "$FW_SERVER"
+      exit 1
+    fi
+    export TINYNV_FW_SOCK="$FW_SOCK"
+    exec "$FW_SERVER" --status "$@"
+    ;;
+  --stop-gpu-server)
+    pids=$(pgrep -f "tinygpu-fw-server" 2>&1)
+    pg_rc=$?
+    if [ "$pg_rc" -gt 1 ]; then
+      echo "llama-server-mc: cannot inspect process list: $pids" >&2
+      exit 1
+    fi
+    stop_pids=""
+    for p in $pids; do
+      [ "$p" = "$$" ] && continue
+      stop_pids="$stop_pids $p"
+    done
+    if [ -z "$stop_pids" ]; then
+      echo "tinygpu-fw-server is not running"
+      exit 0
+    fi
+    log "stopping tinygpu-fw-server (SIGINT to PIDs:$stop_pids)"
+    for p in $stop_pids; do
+      parent=$(ps -o ppid= -p "$p" | tr -d '[:space:]')
+      # The launcher forwards the stop to its own workers and waits for their unload.
+      case "$stop_pids " in *" $parent "*) [ -n "$parent" ] && continue;; esac
+      kill -INT "$p" 2>/dev/null || true
+    done
+    max_ticks=$((FW_TIMEOUT * 10))
+    i=0
+    while [ "$i" -lt "$max_ticks" ]; do
+      alive=0
+      for p in $stop_pids; do
+        if kill -0 "$p" 2>/dev/null; then
+          alive=1
+          break
+        fi
+      done
+      [ "$alive" -eq 0 ] && break
+      sleep 0.1
+      i=$((i + 1))
+    done
+    still=""
+    for p in $stop_pids; do
+      kill -0 "$p" 2>/dev/null && still="$still $p"
+    done
+    if [ -n "$still" ]; then
+      log "tinygpu-fw-server did not exit within ${FW_TIMEOUT}s (PIDs:$still)"
+      echo "llama-server-mc: tinygpu-fw-server did not stop cleanly within ${FW_TIMEOUT}s (PIDs:$still)" >&2
+      exit 1
+    fi
+    log "tinygpu-fw-server stopped cleanly"
+    echo "tinygpu-fw-server stopped"
+    if [ -f "$HOME/Library/LaunchAgents/com.intel-mac-cuda.fw-server.plist" ]; then
+      echo "launchd will not restart a clean stop; it restarts at next login or via: launchctl kickstart gui/$(id -u)/com.intel-mac-cuda.fw-server"
+    fi
+    exit 0
+    ;;
+esac
+
+log "called with: $*"
+# Resolve each device option in command-line order. Translate --option=value for llama.cpp.
+main_at=0
+draft_at=0
+projector_at=0
+position=0
+list_devices=0
+draft_dev=
+projector_dev=${MTMD_BACKEND_DEVICE:-}
+n=$#
+while [ "$n" -gt 0 ]; do
+  a=$1; shift; n=$((n - 1))
+  position=$((position + 1))
+  option=${a%%=*}
+  case "$option" in
+    --list-devices|--list_devices) list_devices=1; set -- "$@" "$a" ;;
+    --device|-dev|--spec-draft-device|--spec_draft_device|--device-draft|--device_draft|-devd|--mmproj-device|--mmproj_device|-mmdev)
+      if [ "$a" != "$option" ]; then
+        value=${a#*=}
+      elif [ "$n" -gt 0 ]; then
+        value=$1; shift; n=$((n - 1))
+      else
+        echo "llama-server-mc: $option requires a device" >&2
+        exit 1
+      fi
+      case "$option" in
+        --device|-dev) main_at=$position; DEV=$value ;;
+        --mmproj-device|--mmproj_device|-mmdev)
+          projector_at=$position; projector_dev=$value; unset MTMD_BACKEND_DEVICE ;;
+        *) draft_at=$position; draft_dev=$value ;;
+      esac
+      set -- "$@" "$option" "$value"
+      position=$((position + 1))
+      ;;
+    *) set -- "$@" "$a" ;;
+  esac
+done
+unset LLAMA_ARG_DEVICE
+
+# The shim provides one CUDA compute context per process. Metal can share that process.
+cuda_ordinal=
+devices="$DEV,$draft_dev,$projector_dev"
+while [ -n "$devices" ]; do
+  device=${devices%%,*}
+  case "$devices" in *,*) devices=${devices#*,} ;; *) devices= ;; esac
+  case "$device" in
+    [Cc][Uu][Dd][Aa][0-9]*)
+      ordinal=${device#????}
+      case "$ordinal" in *[!0-9]*|0?*) continue ;; esac
+      if [ -n "$cuda_ordinal" ] && [ "$cuda_ordinal" != "$ordinal" ]; then
+        echo "llama-server-mc: CUDA$cuda_ordinal and CUDA$ordinal require separate server processes" >&2
+        exit 1
+      fi
+      cuda_ordinal=$ordinal
+      ;;
+  esac
+done
+uses_cuda=0
+[ -z "$cuda_ordinal" ] || uses_cuda=1
+
+fw_socket_answers() {
+  [ -S "$FW_SOCK" ] || return 1
+  if [ -x "$FW_SERVER" ]; then
+    "$FW_SERVER" --status --sock "$FW_SOCK" --power-get --json >/dev/null 2>&1
+    return $?
+  fi
+  pgrep -f "tinygpu-fw-server" >/dev/null 2>&1
+}
+
+wait_fw_socket() {
+  fw_pid=${1:-}
+  require_manifest=${2:-0}
+  max_ticks=$((FW_TIMEOUT * 5))
+  i=0
+  while [ "$i" -lt "$max_ticks" ]; do
+    if { [ "$require_manifest" -eq 0 ] || [ -r "$FW_SOCK.devices" ]; } && fw_socket_answers; then
+      return 0
+    fi
+    if [ -n "$fw_pid" ] && ! kill -0 "$fw_pid" 2>/dev/null; then
+      log "tinygpu-fw-server (PID $fw_pid) exited before socket answered"
+      return 1
+    fi
+    sleep 0.2
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# Touch the NVIDIA card only when CUDA runs: ensure tinygpu-fw-server is live, else keep the CUDA plugin out
+# so the card is never opened and its firmware never booted (GGML_DISABLE_CUDA).
+if [ $uses_cuda = 0 ]; then
+  log "no CUDA device selected: CUDA plugin disabled, NVIDIA card left alone"
+  export GGML_DISABLE_CUDA=1
+else
+  case "$PWR" in
+    default|limit|lock) ;;
+    *) log "invalid IMC_POWER='$PWR', using default"; PWR=default ;;
+  esac
+  if fw_socket_answers; then
+    log "using running tinygpu-fw-server on $FW_SOCK"
+  elif pgrep -f "tinygpu-fw-server" >/dev/null 2>&1; then
+    log "tinygpu-fw-server already running; waiting for $FW_SOCK"
+    if ! wait_fw_socket ""; then
+      msg="llama-server-mc: tinygpu-fw-server did not answer on $FW_SOCK within ${FW_TIMEOUT}s; CUDA will report 0 devices"
+      log "$msg"
+      echo "$msg" >&2
+    fi
+  elif [ -x "$FW_SERVER" ]; then
+    mkdir -p "$(dirname "$FW_LOG")" 2>/dev/null || true
+    log "starting $FW_SERVER (power=$PWR, sock=$FW_SOCK, log=$FW_LOG)"
+    TINYNV_FW_DIR="${TINYNV_FW_DIR:-/usr/local/share/tinygpu-fw/firmware}" \
+      nohup "$FW_SERVER" --launch --power "$PWR" "$FW_SOCK" >> "$FW_LOG" 2>&1 &
+    fw_pid=$!
+    if ! wait_fw_socket "$fw_pid" 1; then
+      msg="llama-server-mc: tinygpu-fw-server failed to answer on $FW_SOCK within ${FW_TIMEOUT}s; CUDA will report 0 devices"
+      log "$msg"
+      echo "$msg" >&2
+      if kill -0 "$fw_pid" 2>/dev/null; then
+        kill -INT "$fw_pid" 2>/dev/null || true
+        j=0; while kill -0 "$fw_pid" 2>/dev/null && [ "$j" -lt 50 ]; do sleep 0.1; j=$((j + 1)); done
+      fi
+    fi
+  else
+    warn_missing_bin "tinygpu-fw-server" "$FW_SERVER"
+  fi
+fi
+
+# ToshLLM's turbo4 KV cache runs on CUDA too (ggml-cuda/turbo4.cu); turbo2/turbo3 have no CUDA kernels yet, so they
+# become turbo4 (the nearest supported type) when CUDA runs part of the model
+n=$#; i=0; prev=""
+while [ $i -lt $n ]; do
+  a=$1; shift; i=$((i + 1))
+  # Earlier selections may name a device that the chosen backend has hidden.
+  case "$a" in
+    --device|-dev) last=$main_at ;;
+    --spec-draft-device|--spec_draft_device|--device-draft|--device_draft|-devd) last=$draft_at ;;
+    --mmproj-device|--mmproj_device|-mmdev) last=$projector_at ;;
+    *) last=0 ;;
+  esac
+  if [ "$last" -gt "$i" ]; then
+    shift; i=$((i + 1)); prev=; continue
+  fi
+  case "$prev" in
+    -ctk|-ctv|--cache-type-k|--cache-type-v|-ctkd|-ctvd|--cache-type-k-draft|--cache-type-v-draft)
+      case "$a" in turbo2*|turbo3*) if [ $uses_cuda = 1 ]; then log "mapping KV cache type $a -> $KVF"; a=$KVF; fi;; esac;;
+  esac
+  case "$a" in
+    --cache-type-[kv]=turbo[23]*|--cache-type-[kv]-draft=turbo[23]*)
+      if [ $uses_cuda = 1 ]; then log "mapping ${a%%=*}=${a#*=} -> $KVF"; a="${a%%=*}=$KVF"; fi;;
+  esac
+  # ToshLLM keeps a BF16 vision projector on the CPU when its (Metal) GPU lacks BF16. With CUDA loaded the projector
+  # runs on the NVIDIA GPU (the first GPU device), which has BF16, so let it.
+  if [ $uses_cuda = 1 ] && [ "$a" = "--no-mmproj-offload" ]; then log "dropping --no-mmproj-offload (CUDA has BF16)"; prev=$a; continue; fi
+  set -- "$@" "$a"; prev=$a
+done
+if [ "$main_at" = 0 ]; then set -- --device "$DEV" "$@"; fi
+
+if [ $uses_cuda = 1 ]; then
+  unset GGML_DISABLE_CUDA TINYNV_FW_MODE TINYNV_CUDA_ORDINAL
+  export TINYNV_SOCKET="$FW_SOCK" TINYNV_FW_SERVER=1
+  if [ "$list_devices" = 0 ]; then
+    export TINYNV_CUDA_ORDINAL="$cuda_ordinal"
+  fi
+  if [ -d "$ENGINE/cuda-backends" ]; then
+    # Keep the primary socket for shim discovery. Use the selected worker to identify its chip.
+    manifest="$FW_SOCK.devices"
+    if [ -e "$manifest" ]; then
+      if ! gpu_socket=$(awk -v ordinal="$cuda_ordinal" -v primary="$FW_SOCK" '
+        NR == 1 && $0 !~ /^TINYNV_DEVICES_V1 [0-9]+$/ { exit 1 }
+        NR == 2 && $0 != primary { exit 1 }
+        NR == ordinal + 2 && /^\// { print; exit }
+      ' "$manifest") || [ -z "$gpu_socket" ]; then
+        echo "llama-server-mc: CUDA$cuda_ordinal is not listed in $manifest" >&2
+        exit 1
+      fi
+    elif [ "$cuda_ordinal" = 0 ]; then
+      gpu_socket=$FW_SOCK
+    else
+      echo "llama-server-mc: CUDA$cuda_ordinal requires the firmware device list at $manifest" >&2
+      exit 1
+    fi
+    if ! status=$("$FW_SERVER" --status --sock "$gpu_socket" --power-get --json); then
+      echo "llama-server-mc: could not identify CUDA$cuda_ordinal through $gpu_socket" >&2
+      exit 1
+    fi
+    chip=$(printf '%s\n' "$status" | sed -n 's/.*"chip"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | tr '[:lower:]' '[:upper:]')
+    case "$chip" in
+      GA1*) cuda_target=sm_86 ;;
+      AD1*) cuda_target=sm_89 ;;
+      GB2*) cuda_target=sm_120a ;;
+      *) echo "llama-server-mc: unsupported NVIDIA chip on CUDA$cuda_ordinal: $chip" >&2; exit 1 ;;
+    esac
+    backend="$ENGINE/cuda-backends/$cuda_target/libggml-cuda.so"
+    [ -r "$backend" ] || { echo "llama-server-mc: missing backend $backend" >&2; exit 1; }
+    export GGML_BACKEND_PATH="$backend"
+    log "selected CUDA backend $cuda_target for $chip (CUDA$cuda_ordinal via $gpu_socket)"
+  fi
+  log "running (fw): $ENGINE/llama-server $*"
+else
+  log "running (no-cuda): $ENGINE/llama-server $*"
+fi
+
+export TOSH_FA_AMD=${TOSH_FA_AMD:-1}
+exec "$ENGINE/llama-server" "$@"

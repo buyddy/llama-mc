@@ -3,6 +3,7 @@
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
+#include "llama-mmap.h"
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
@@ -351,6 +352,8 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
+        std::vector<const ggml_tensor *> mapped_experts;
+        std::vector<int32_t> last_routed;
     };
 
     struct binding {
@@ -561,6 +564,11 @@ struct llama_moe_cache::impl {
                 layer & l = layers[il];
                 l.ig      = (int32_t) ig;
                 l.experts = llama_moe_cache_layer_experts(model.layers[il]);
+                for (const ggml_tensor * weight : l.experts) {
+                    if (model.can_prefetch.count(weight)) {
+                        l.mapped_experts.push_back(weight);
+                    }
+                }
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
                     ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
@@ -764,6 +772,30 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    void prefetch_next_layer(int32_t il) const {
+        if (size_t(il + 1) >= layers.size()) {
+            return;
+        }
+        const layer & next = layers[il + 1];
+        if (next.last_routed.empty()) {
+            return;
+        }
+
+        // Use the preceding decode's route as a read-ahead hint. The actual route is always resolved independently.
+        const group & g = groups[next.ig];
+        const int32_t * slots = g.lru.slot_map[il + 1];
+        llama_memory_ranges ranges;
+        for (int32_t expert : next.last_routed) {
+            if (expert < 0 || expert >= next.mapped_experts.front()->ne[2] || slots[expert] < g.n_slots) {
+                continue;
+            }
+            for (const ggml_tensor * weight : next.mapped_experts) {
+                ranges.push_back({static_cast<const uint8_t *>(weight->data) + expert*weight->nb[2], weight->nb[2]});
+            }
+        }
+        llama_prefetch(std::move(ranges));
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
@@ -807,6 +839,13 @@ struct llama_moe_cache::impl {
 
         if (trace != nullptr) {
             write_trace(il, n_used);
+        }
+
+        if (ids.size() == size_t(n_used)) {
+            if (!l.mapped_experts.empty()) {
+                l.last_routed.assign(ids.begin(), ids.end());
+            }
+            prefetch_next_layer(il);
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average

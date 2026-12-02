@@ -68,6 +68,7 @@
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
+#include "ggml-cuda/turbo4.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
 #include "ggml-cuda/solve_tri.cuh"
 #include "ggml-cuda/tri.cuh"
@@ -187,6 +188,25 @@ static bool ggml_cuda_p2p_enabled() {
     return enabled;
 }
 
+static int ggml_cuda_selected_device() {
+#if defined(__APPLE__)
+    // macuda can enumerate every card, but a process can only open one compute context.
+    static const int device = [] {
+        const char * value = getenv("TINYNV_CUDA_ORDINAL");
+        if (value == nullptr) {
+            return -1;
+        }
+        char * end;
+        const long ordinal = std::strtol(value, &end, 10);
+        return end != value && *end == '\0' && ordinal >= 0 && ordinal < GGML_CUDA_MAX_DEVICES
+            ? static_cast<int>(ordinal) : -1;
+    }();
+    return device;
+#else
+    return -1;
+#endif
+}
+
 bool ggml_cuda_pool_debug_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_POOL_DEBUG");
     return enabled;
@@ -272,12 +292,21 @@ static ggml_cuda_device_info ggml_cuda_init() {
 
     GGML_ASSERT(info.physical_device_count <= GGML_CUDA_MAX_DEVICES);
 
+    const int selected = ggml_cuda_selected_device();
+    if (selected >= info.physical_device_count && selected >= 0) {
+        GGML_LOG_ERROR("%s: selected CUDA device %d is unavailable\n", __func__, selected);
+        return {};
+    }
+    if (selected >= 0) {
+        CUDA_CHECK(cudaSetDevice(selected));
+    }
+
     // by default expose exactly the physical devices; GGML_CUDA_DEVICES can request a different
     // number of (virtual) devices to emulate multi-GPU systems on a machine with fewer GPUs
     info.device_count = info.physical_device_count;
 
     const char * devices_env = getenv("GGML_CUDA_DEVICES");
-    if (devices_env != nullptr && info.physical_device_count > 0) {
+    if (selected < 0 && devices_env != nullptr && info.physical_device_count > 0) {
         const int requested = atoi(devices_env);
         if (requested > 0) {
             info.device_count = requested;
@@ -496,7 +525,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
     // configure logging to stdout
     // CUBLAS_CHECK(cublasLoggerConfigure(1, 1, 0, nullptr));
 
-    if (ggml_cuda_p2p_enabled()) {
+    if (selected < 0 && ggml_cuda_p2p_enabled()) {
         for (int id = 0; id < info.physical_device_count; ++id) {
             CUDA_CHECK(cudaSetDevice(id));
             for (int id_other = 0; id_other < info.physical_device_count; ++id_other) {
@@ -1335,7 +1364,8 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
 
-    if (device >= ggml_backend_cuda_get_device_count()) {
+    const int selected = ggml_cuda_selected_device();
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count() || (selected >= 0 && device != selected)) {
         return nullptr;
     }
 
@@ -1344,10 +1374,12 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     static bool ggml_backend_cuda_buffer_type_initialized = false;
 
     if (!ggml_backend_cuda_buffer_type_initialized) {
-        for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+        const int first = std::max(0, selected);
+        const int end = selected >= 0 ? selected + 1 : ggml_backend_cuda_get_device_count();
+        for (int i = first; i < end; i++) {
             ggml_backend_cuda_buffer_types[i] = {
                 /* .iface    = */ ggml_backend_cuda_buffer_type_interface,
-                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i - first),
                 /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i)},
             };
         }
@@ -3125,6 +3157,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_GATED_DELTA_NET:
             ggml_cuda_op_gated_delta_net(ctx, dst);
+            break;
+        case GGML_OP_TURBO_WHT:   // intel-mac-cuda: ToshLLM TurboQuant rotation
+            ggml_cuda_op_turbo_wht(ctx, dst);
             break;
         case GGML_OP_DSV4_HC_COMB:
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
@@ -6575,7 +6610,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                            (
                                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_F8_E4M3 ||
                                op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_Q4_1 || op->type == GGML_TYPE_Q5_0 ||
-                               op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL) &&
+                               op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL ||
+                               (op->type == GGML_TYPE_TURBO4_0 && op->src[0]->ne[0] % QK_TURBO4 == 0)) &&
                                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16)
                            ) || (
                                op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_F16
@@ -6868,6 +6904,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                 op->type == GGML_TYPE_F32;
+        case GGML_OP_TURBO_WHT: {
+            int group_size;
+            memcpy(&group_size, op->op_params + sizeof(int), sizeof(int));   // op_params[4]: ggml_turbo_wht writes it with int-pointer arithmetic
+            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
+                (group_size == 32 || group_size == 64 || group_size == 128) &&
+                (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32);
+        }
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:
@@ -7111,8 +7154,12 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
 
             const ggml_cuda_device_info & info = ggml_cuda_info();
             const bool virtual_devices = info.device_count > info.physical_device_count;
+            const int selected = ggml_cuda_selected_device();
 
             for (int i = 0; i < info.device_count; i++) {
+                if (selected >= 0 && i != selected) {
+                    continue;
+                }
                 const int physical_id = info.devices[i].physical_device;
 
                 ggml_backend_cuda_device_context * dev_ctx = new ggml_backend_cuda_device_context;
@@ -7154,7 +7201,8 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
 }
 
 ggml_backend_t ggml_backend_cuda_init(int device) {
-    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+    const int selected = ggml_cuda_selected_device();
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count() || (selected >= 0 && device != selected)) {
         GGML_LOG_ERROR("%s: invalid device %d\n", __func__, device);
         return nullptr;
     }
@@ -7168,7 +7216,7 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
     ggml_backend_t cuda_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cuda_guid(),
         /* .iface   = */ ggml_backend_cuda_interface,
-        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
+        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device - std::max(0, selected)),
         /* .context = */ ctx,
     };
 

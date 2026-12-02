@@ -579,7 +579,9 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("zendnn",   silent, dir_path);  // AMD ZenDNN backend
     ggml_backend_load_best("zdnn",     silent, dir_path);  // IBM zDNN backend
     ggml_backend_load_best("cann",     silent, dir_path);
-    ggml_backend_load_best("cuda",     silent, dir_path);
+    if (getenv("GGML_DISABLE_CUDA") == nullptr) {
+        ggml_backend_load_best("cuda", silent, dir_path);
+    }
     ggml_backend_load_best("hip",      silent, dir_path);
     ggml_backend_load_best("metal",    silent, dir_path);
     ggml_backend_load_best("rpc",      silent, dir_path);

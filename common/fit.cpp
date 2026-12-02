@@ -264,7 +264,7 @@ common_device_memory_data_vec common_get_device_memory_data(
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
-        size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level) {
+        size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level, bool moe_auto) {
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
@@ -374,6 +374,47 @@ static void common_params_fit_impl(
     } else {
         for (size_t id = 0; id < nd; id++) {
             margins.push_back(margins_s[id]);
+        }
+    }
+
+    // Explicit placements belong to the caller. Only change cache type while finding an automatic MoE layout.
+    const bool auto_moe = moe_auto && hp_nex > 0 && nd > 0 &&
+        mparams->n_gpu_layers == default_mparams.n_gpu_layers &&
+        (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides[0].pattern) &&
+        (!mparams->tensor_split || std::all_of(mparams->tensor_split, mparams->tensor_split + nd,
+            [](float fraction) { return fraction == 0.0f; }));
+    const auto fits_device_margins = [&](const dmds_t & measured) {
+        for (size_t id = 0; id < nd; ++id) {
+            if (measured[id].free - int64_t(measured[id].mb.total()) < margins[id]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (auto_moe && cparams->flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED &&
+            (cparams->type_v == GGML_TYPE_F16 || cparams->type_v == GGML_TYPE_BF16 || cparams->type_v == GGML_TYPE_Q8_0) &&
+            !fits_device_margins(dmds_full)) {
+        auto trial = *cparams;
+        trial.type_v = GGML_TYPE_TURBO4_0;
+        try {
+            auto measured = common_get_device_memory_data_impl(
+                paths_model, mparams, &trial, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            add_extra_memory(measured);
+            // Turbo4 is only useful when it actually reduces the measured allocation.
+            bool smaller = false;
+            bool larger = false;
+            for (size_t id = 0; id < nd; ++id) {
+                smaller |= measured[id].mb.total() < dmds_full[id].mb.total();
+                larger  |= measured[id].mb.total() > dmds_full[id].mb.total();
+            }
+            if ((smaller && !larger) || fits_device_margins(measured)) {
+                cparams->type_v = trial.type_v;
+                dmds_full = std::move(measured);
+                LOG_INF("%s: MoE auto selected Turbo4 for the value cache\n", __func__);
+            }
+        } catch (const std::runtime_error & e) {
+            LOG_TRC("%s: MoE auto could not fit Turbo4: %s\n", __func__, e.what());
         }
     }
 
@@ -715,6 +756,7 @@ static void common_params_fit_impl(
     };
 
     int64_t global_surplus_cpu_moe = 0;
+    int64_t expert_cache_budget     = 0;
     if (hp_nex > 0) {
         const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
@@ -740,6 +782,19 @@ static void common_params_fit_impl(
                 __func__, -global_surplus_cpu_moe/MiB);
         }
 
+        if (auto_moe && cparams->moe_cache_size == 0 && fits_device_margins(dmds_cpu_moe)) {
+            // Keep space for permanent GPU experts and reserve an arena for recently used host experts.
+            // Reserve the entire arena on each card because a placement may use only one card's cache.
+            int64_t slack = 16 * 1024 * MiB;
+            for (size_t id = 0; id < nd; ++id) {
+                slack = std::min(slack, dmds_cpu_moe[id].free - int64_t(dmds_cpu_moe[id].mb.total()) - margins[id]);
+            }
+            expert_cache_budget = (slack / (4 * MiB)) * MiB;
+            if (expert_cache_budget < 256 * MiB) {
+                expert_cache_budget = 0;
+            }
+        }
+
         // reset
         tensor_buft_overrides[0] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
@@ -748,7 +803,7 @@ static void common_params_fit_impl(
     std::vector<int64_t> targets; // maximum acceptable memory use per device
     targets.reserve(nd);
     for (size_t id = 0; id < nd; id++) {
-        targets.push_back(dmds_full[id].free - margins[id]);
+        targets.push_back(dmds_full[id].free - margins[id] - expert_cache_budget);
         LOG_TRC("%s: id=%zu, target=%" PRId64 " MiB\n", __func__, id, targets[id]/MiB);
     }
 
@@ -975,6 +1030,36 @@ static void common_params_fit_impl(
     }
 
     set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+    if (expert_cache_budget > 0) {
+        auto trial = *cparams;
+        trial.moe_cache_size = expert_cache_budget;
+        auto trial_model = *mparams;
+        // Cached uploads need the original GGUF layout. CPU repacking also makes a private
+        // copy instead of reusing the file mapping.
+        trial_model.use_extra_bufts = false;
+        try {
+            const auto baseline = common_get_device_memory_data_impl(
+                paths_model, &trial_model, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            auto measured = common_get_device_memory_data_impl(
+                paths_model, &trial_model, &trial, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            bool cache_allocated = false;
+            for (size_t id = 0; id < nd; ++id) {
+                cache_allocated |= measured[id].mb.context > baseline[id].mb.context;
+            }
+            add_extra_memory(measured);
+            if (cache_allocated && fits_device_margins(measured)) {
+                cparams->moe_cache_size = trial.moe_cache_size;
+                *mparams = trial_model;
+                if (mparams->load_mode == LLAMA_LOAD_MODE_AUTO && llama_supports_mmap()) {
+                    mparams->load_mode = LLAMA_LOAD_MODE_MMAP_ON_DEMAND;
+                }
+                LOG_INF("%s: MoE auto selected a %" PRId64 " MiB GPU cache budget for host experts\n",
+                    __func__, expert_cache_budget/MiB);
+            }
+        } catch (const std::runtime_error & e) {
+            LOG_WRN("%s: MoE auto is using static placement without an expert cache: %s\n", __func__, e.what());
+        }
+    }
 }
 
 enum common_params_fit_status common_fit_params(
@@ -986,11 +1071,12 @@ enum common_params_fit_status common_fit_params(
         size_t * margins,
         uint32_t n_ctx_min,
         const common_fit_extra_model * extra,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        bool moe_auto) {
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level, moe_auto);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());

@@ -3151,6 +3151,36 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                  int   il,
          ggml_tensor * bias_table,
          ggml_tensor * bias_indices) const {
+    const auto turbo = [](ggml_type type) {
+        return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0;
+    };
+    const bool turbo_k = turbo(k->type);
+    const bool turbo_v = turbo(v->type);
+    if (turbo_k && q->ne[0] < k->ne[0]) {
+        q = ggml_pad(ctx0, q, k->ne[0] - q->ne[0], 0, 0, 0);
+    }
+    if (turbo_k) {
+        GGML_ASSERT(q->ne[0] == k->ne[0]);
+        if (!ggml_is_contiguous(q)) {
+            q = ggml_cont(ctx0, q);
+        }
+        q = ggml_turbo_wht(ctx0, q, 0, 0, nullptr);
+    }
+    const auto unrotate_v = [&](ggml_tensor * output) {
+        if (turbo_v && output->ne[0] % 128 == 0) {
+            if (!ggml_is_contiguous(output)) {
+                output = ggml_cont(ctx0, output);
+            }
+            output = ggml_turbo_wht(ctx0, output, 1, 128, nullptr);
+        }
+        const int64_t head = hparams.n_embd_head_v(il);
+        if (turbo_v && head < output->ne[0]) {
+            output = ggml_view_4d(ctx0, output, head, output->ne[1], output->ne[2], output->ne[3],
+                    output->nb[1], output->nb[2], output->nb[3], 0);
+            output = ggml_cont(ctx0, output);
+        }
+        return output;
+    };
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3225,6 +3255,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             }
         }
 
+        cur = unrotate_v(cur);
+
         if (v_mla) {
 #if 0
             // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.
@@ -3291,6 +3323,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
         cb(kqv, "kqv", il);
+        kqv = unrotate_v(kqv);
 
         // for MLA with the absorption optimization, we need to "decompress" from MQA back to MHA
         if (v_mla) {
@@ -3548,6 +3581,7 @@ ggml_tensor * llm_graph_context::build_attn(
     return cur;
 }
 
+
 static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
            ggml_context * ctx0,
      const llama_ubatch & ubatch,
@@ -3721,9 +3755,10 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    const bool turbo_k = k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0;
 
-    // MLA: V is a view of the first n_embd_v elements of K
-    const int64_t n_embd_v = v_cur ? v_cur->ne[0] : v_mla->ne[0];
+    // MLA: V is a view of the first n_embd_v elements of K; a turbo K keeps whole blocks
+    const int64_t n_embd_v = turbo_k ? k->ne[0] : v_cur ? v_cur->ne[0] : v_mla->ne[0];
     ggml_tensor * v = ggml_view_4d(ctx0, k, n_embd_v, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask_top_k, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il);
