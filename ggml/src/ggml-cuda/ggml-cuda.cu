@@ -188,9 +188,25 @@ static bool ggml_cuda_p2p_enabled() {
     return enabled;
 }
 
+#ifdef GGML_CUDA_MACUDA
+static int ggml_macuda_device = -1;
+
+// The dynamic loader calls this before registering the backend instance.
+extern "C" {
+GGML_BACKEND_API void ggml_backend_macuda_set_device(int device) {
+    ggml_macuda_device = device;
+}
+}
+#endif
+
 static int ggml_cuda_selected_device() {
+#ifdef GGML_CUDA_MACUDA
+    if (ggml_macuda_device >= 0) {
+        return ggml_macuda_device;
+    }
+#endif
 #if defined(__APPLE__)
-    // macuda can enumerate every card, but a process can only open one compute context.
+    // Legacy macuda loading selects one card through the environment.
     static const int device = [] {
         const char * value = getenv("TINYNV_CUDA_ORDINAL");
         if (value == nullptr) {
@@ -3272,6 +3288,11 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
     if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
+        return false;
+    }
+
+    // Different macuda instances have separate streams and address spaces.
+    if (ggml_backend_dev_backend_reg(backend_src->device) != ggml_backend_dev_backend_reg(backend_dst->device)) {
         return false;
     }
 

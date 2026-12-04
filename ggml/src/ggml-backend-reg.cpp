@@ -10,6 +10,8 @@
 #include <type_traits>
 #include <vector>
 #include <cctype>
+#include <cerrno>
+#include <cstdlib>
 
 #ifdef _WIN32
 #    define WIN32_LEAN_AND_MEAN
@@ -19,6 +21,10 @@
 #    include <windows.h>
 #elif defined(__APPLE__)
 #    include <mach-o/dyld.h>
+#    include <sys/clonefile.h>
+#    include "ggml-cuda.h"
+#    include <mutex>
+#    include <sstream>
 #    include <dlfcn.h>
 #else
 #    include <dlfcn.h>
@@ -217,7 +223,7 @@ struct ggml_backend_registry {
         devices.push_back(device);
     }
 
-    ggml_backend_reg_t load_backend(const fs::path & path, bool silent) {
+    ggml_backend_reg_t load_backend(const fs::path & path, bool silent, int macuda_device = -1) {
         dl_handle_ptr handle { dl_load_library(path) };
         if (!handle) {
             if (!silent) {
@@ -242,6 +248,16 @@ struct ggml_backend_registry {
             return nullptr;
         }
 
+        if (macuda_device >= 0) {
+            auto set_device = (void (*)(int)) dl_get_sym(handle.get(), "ggml_backend_macuda_set_device");
+            if (!set_device) {
+                GGML_LOG_ERROR("%s: %s lacks the macuda device selector; rebuild the CUDA plugin\n",
+                        __func__, path_str(path).c_str());
+                return nullptr;
+            }
+            set_device(macuda_device);
+        }
+
         ggml_backend_reg_t reg = backend_init_fn();
         if (!reg || reg->api_version != GGML_BACKEND_API_VERSION) {
             if (!silent) {
@@ -254,6 +270,14 @@ struct ggml_backend_registry {
                 }
             }
             return nullptr;
+        }
+
+        if (macuda_device >= 0) {
+            if (ggml_backend_reg_dev_count(reg) != 1 ||
+                    ggml_backend_dev_name(ggml_backend_reg_dev_get(reg, 0)) != "CUDA" + std::to_string(macuda_device)) {
+                GGML_LOG_ERROR("%s: %s did not register CUDA%d\n", __func__, path_str(path).c_str(), macuda_device);
+                return nullptr;
+            }
         }
 
         GGML_LOG_INFO("%s: loaded %s backend from %s\n", __func__, ggml_backend_reg_name(reg), path_str(path).c_str());
@@ -564,6 +588,64 @@ static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent,
     return get_reg().load_backend(best_path, silent);
 }
 
+#if defined(__APPLE__)
+static void ggml_backend_load_macuda(const char * devices) {
+    static std::once_flag loaded;
+    std::call_once(loaded, [devices] {
+        std::istringstream ordinals(devices);
+        std::vector<fs::path> loaded_paths;
+        for (int ordinal; ordinals >> ordinal;) {
+            if (ordinal < 0 || ordinal >= GGML_CUDA_MAX_DEVICES) {
+                GGML_LOG_ERROR("%s: invalid CUDA ordinal %d\n", __func__, ordinal);
+                continue;
+            }
+            const std::string key = "GGML_MACUDA_BACKEND_" + std::to_string(ordinal);
+            const char * path = std::getenv(key.c_str());
+            if (!path || !*path) {
+                GGML_LOG_ERROR("%s: missing backend for CUDA%d\n", __func__, ordinal);
+                continue;
+            }
+            std::error_code err;
+            const fs::path original = fs::canonical(path, err);
+            if (err) {
+                GGML_LOG_ERROR("%s: could not resolve %s: %s\n", __func__, path, err.message().c_str());
+                continue;
+            }
+            if (std::find(loaded_paths.begin(), loaded_paths.end(), original) == loaded_paths.end()) {
+                if (get_reg().load_backend(original, false, ordinal)) {
+                    loaded_paths.push_back(original);
+                }
+                continue;
+            }
+
+            // dyld reuses an already open image. Give a second card of the same architecture a separate image.
+            fs::path temp = fs::temp_directory_path(err);
+            if (!err) {
+                std::string pattern = path_str(temp / "llama-mc-cuda.XXXXXX");
+                if (mkdtemp(pattern.data())) {
+                    temp = pattern;
+                    const fs::path copy = temp / original.filename();
+                    if (clonefile(original.c_str(), copy.c_str(), 0) != 0) {
+                        fs::copy_file(original, copy, err);
+                    }
+                    if (!err) {
+                        get_reg().load_backend(copy, false, ordinal);
+                    }
+                    std::error_code cleanup_err;
+                    fs::remove_all(temp, cleanup_err);
+                } else {
+                    err = std::error_code(errno, std::generic_category());
+                }
+            }
+            if (err) {
+                GGML_LOG_ERROR("%s: could not make a separate backend for CUDA%d: %s\n",
+                        __func__, ordinal, err.message().c_str());
+            }
+        }
+    });
+}
+#endif
+
 void ggml_backend_load_all() {
     ggml_backend_load_all_from_path(nullptr);
 }
@@ -580,7 +662,15 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("zdnn",     silent, dir_path);  // IBM zDNN backend
     ggml_backend_load_best("cann",     silent, dir_path);
     if (getenv("GGML_DISABLE_CUDA") == nullptr) {
-        ggml_backend_load_best("cuda", silent, dir_path);
+#if defined(__APPLE__)
+        const char * macuda = std::getenv("GGML_MACUDA_DEVICES");
+        if (macuda) {
+            ggml_backend_load_macuda(macuda);
+        } else
+#endif
+        {
+            ggml_backend_load_best("cuda", silent, dir_path);
+        }
     }
     ggml_backend_load_best("hip",      silent, dir_path);
     ggml_backend_load_best("metal",    silent, dir_path);

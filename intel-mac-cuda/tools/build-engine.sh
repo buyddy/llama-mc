@@ -85,6 +85,7 @@ source="$work/llama.cpp"
 build="$source/build-dl"
 bin="$build/bin"
 revision=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)
+branch=$(git -C "$root" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)
 
 if [ "$link_only" -eq 0 ]; then
     export CONTAINER_RUNTIME=docker JOBS="$jobs"
@@ -110,7 +111,7 @@ fi
 
 sdk=$(sh "$shim/build/sdk.sh")
 export TINYCC_GGML_MAC="$source/ggml" TINYCC_SYSROOT="$sdk"
-export DEFS_EXTRA="-DGGML_BACKEND_DL -DGGML_BACKEND_SHARED -DGGML_BACKEND_BUILD -DGGML_SHARED"
+export DEFS_EXTRA="-DGGML_BACKEND_DL -DGGML_BACKEND_SHARED -DGGML_BACKEND_BUILD -DGGML_SHARED -DGGML_CUDA_MACUDA"
 stage=$(mktemp -d "$out/.engine.XXXXXX")
 for file in "$bin"/llama-server "$bin"/llama-cli "$bin"/llama-bench "$bin"/*.dylib "$bin"/*.so; do
     [ "${file##*/}" = libggml-cuda.so ] || cp -pP "$file" "$stage/"
@@ -142,7 +143,8 @@ for arch in $targets; do
     plugin="$stage/cuda-backends/$arch/libggml-cuda.so"
     mkdir -p "$(dirname "$plugin")"
     /usr/bin/clang++ -isysroot "$sdk" -mmacosx-version-min=14.0 -dynamiclib \
-        -install_name @rpath/libggml-cuda.so -o "$plugin" \
+        -install_name "@rpath/cuda-backends/$arch/libggml-cuda.so" -o "$plugin" \
+        -Wl,-exported_symbol,_ggml_backend_init -Wl,-exported_symbol,_ggml_backend_macuda_set_device \
         -Wl,-force_load,"$archive" \
         "$shim/$shim_build/libtinycudart.a" "$shim/$shim_build/libtinycublas.a" \
         "$shim/$shim_build/nv/libtinynv.a" "$work/native-demangle/libLLVMDemangle.a" \
@@ -151,7 +153,7 @@ for arch in $targets; do
     codesign --verify "$plugin"
     printf 'CUDA plugin linked: %s\n' "$arch"
 done
-printf 'Source commit: %s\nCUDA targets: %s\n' "$revision" "$targets" > "$stage/BUILD-INFO.txt"
+printf 'Source branch: %s\nSource commit: %s\nCUDA targets: %s\n' "$branch" "$revision" "$targets" > "$stage/BUILD-INFO.txt"
 mv "$stage" "$dest"
 stage=
 printf 'Engine built: %s/llama-server-mc\n' "$dest"

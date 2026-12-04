@@ -3,10 +3,10 @@
 Build all three CUDA plugins following the [root build guide](../BUILD_AGENT.md). From the repository root, package the engine into one ZIP.
 
 ~~~sh
-sh tools/release/package.sh release/engine v1.1.0
+sh tools/release/package.sh release/engine v1.1.1
 ~~~
 
-Publish the ZIP and its `.sha256` as downloadable GitHub Release assets on tag `llama-mc-v1.1.0` for the corresponding source. The package and checksum are written to the project's `release/` directory. Git ignores the entire directory, including the assembled engine in `release/engine`. If needed, set `RELEASE_OUT` to an absolute output path.
+llama-mc v1.1.1 is built from the `codex/llama-mc` branch. To publish it, attach the ZIP and its `.sha256` to a GitHub Release for the matching source revision. The package and checksum are written to the project's `release/` directory. Git ignores the entire directory, including the assembled engine in `release/engine`. If needed, set `RELEASE_OUT` to an absolute output path.
 
 ## Install from a release
 
@@ -15,8 +15,8 @@ Extract the release ZIP and run `sh install.sh` from the extracted directory. Th
 After publication, the installer can also fetch and verify the ZIP. Substitute the GitHub owner and repository. For a custom GitHub tag, set `RELEASE_TAG`.
 
 ~~~sh
-curl -fsSL https://raw.githubusercontent.com/OWNER/REPOSITORY/llama-mc-v1.1.0/tools/release/install.sh |
-  REPOSITORY=OWNER/REPOSITORY VERSION=v1.1.0 sh
+curl -fsSL https://raw.githubusercontent.com/OWNER/REPOSITORY/llama-mc-v1.1.1/tools/release/install.sh |
+  REPOSITORY=OWNER/REPOSITORY VERSION=v1.1.1 sh
 ~~~
 
 See the [project README](../README.md) for selecting devices and configuring ToshLLM.

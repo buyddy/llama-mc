@@ -41,7 +41,7 @@ if [ -f "$source_dir/RELEASE-VERSION" ]; then
     VERSION=$(cat "$engine/RELEASE-VERSION")
 else
     : "${REPOSITORY:?Set REPOSITORY to the GitHub owner/repository}"
-    : "${VERSION:?Set VERSION to the release version, such as v1.1.0}"
+    : "${VERSION:?Set VERSION to the release version, such as v1.1.1}"
     case "$REPOSITORY" in *[!a-zA-Z0-9_./-]*|/*|*/|*..*) fail "Invalid repository." ;; esac
     case "$VERSION" in *[!a-zA-Z0-9_.-]*|*..*) fail "Invalid version." ;; esac
     tag=${RELEASE_TAG:-llama-mc-$VERSION}

@@ -130,6 +130,7 @@ draft_at=0
 projector_at=0
 position=0
 list_devices=0
+split_mode=${LLAMA_ARG_SPLIT_MODE:-layer}
 draft_dev=
 projector_dev=${MTMD_BACKEND_DEVICE:-}
 n=$#
@@ -139,6 +140,18 @@ while [ "$n" -gt 0 ]; do
   option=${a%%=*}
   case "$option" in
     --list-devices|--list_devices) list_devices=1; set -- "$@" "$a" ;;
+    --split-mode|--split_mode|-sm)
+      if [ "$a" != "$option" ]; then
+        split_mode=${a#*=}
+      elif [ "$n" -gt 0 ]; then
+        split_mode=$1; shift; n=$((n - 1))
+      else
+        echo "llama-server-mc: $option requires a mode" >&2
+        exit 1
+      fi
+      set -- "$@" "$option" "$split_mode"
+      position=$((position + 1))
+      ;;
     --device|-dev|--spec-draft-device|--spec_draft_device|--device-draft|--device_draft|-devd|--mmproj-device|--mmproj_device|-mmdev)
       if [ "$a" != "$option" ]; then
         value=${a#*=}
@@ -162,8 +175,8 @@ while [ "$n" -gt 0 ]; do
 done
 unset LLAMA_ARG_DEVICE
 
-# The shim provides one CUDA compute context per process. Metal can share that process.
-cuda_ordinal=
+# Keep one backend instance per selected NVIDIA card, including draft and projector devices.
+cuda_ordinals=
 devices="$DEV,$draft_dev,$projector_dev"
 while [ -n "$devices" ]; do
   device=${devices%%,*}
@@ -172,16 +185,24 @@ while [ -n "$devices" ]; do
     [Cc][Uu][Dd][Aa][0-9]*)
       ordinal=${device#????}
       case "$ordinal" in *[!0-9]*|0?*) continue ;; esac
-      if [ -n "$cuda_ordinal" ] && [ "$cuda_ordinal" != "$ordinal" ]; then
-        echo "llama-server-mc: CUDA$cuda_ordinal and CUDA$ordinal require separate server processes" >&2
-        exit 1
-      fi
-      cuda_ordinal=$ordinal
+      case " $cuda_ordinals " in
+        *" $ordinal "*) ;;
+        *) cuda_ordinals="${cuda_ordinals:+$cuda_ordinals }$ordinal" ;;
+      esac
       ;;
   esac
 done
 uses_cuda=0
-[ -z "$cuda_ordinal" ] || uses_cuda=1
+[ -z "$cuda_ordinals" ] || uses_cuda=1
+case "$cuda_ordinals:$split_mode" in
+  *" "*:row|*" "*:tensor)
+    if [ "$list_devices" = 0 ]; then
+      echo "llama-server-mc: multiple CUDA devices require --split-mode layer (or none to use one device)" >&2
+      exit 1
+    fi
+    ;;
+esac
+unset GGML_MACUDA_DEVICES
 
 fw_socket_answers() {
   [ -S "$FW_SOCK" ] || return 1
@@ -278,47 +299,72 @@ while [ $i -lt $n ]; do
   if [ $uses_cuda = 1 ] && [ "$a" = "--no-mmproj-offload" ]; then log "dropping --no-mmproj-offload (CUDA has BF16)"; prev=$a; continue; fi
   set -- "$@" "$a"; prev=$a
 done
-if [ "$main_at" = 0 ]; then set -- --device "$DEV" "$@"; fi
+if [ "$main_at" = 0 ] && [ "$list_devices" = 0 ]; then set -- --device "$DEV" "$@"; fi
 
 if [ $uses_cuda = 1 ]; then
   unset GGML_DISABLE_CUDA TINYNV_FW_MODE TINYNV_CUDA_ORDINAL
   export TINYNV_SOCKET="$FW_SOCK" TINYNV_FW_SERVER=1
-  if [ "$list_devices" = 0 ]; then
-    export TINYNV_CUDA_ORDINAL="$cuda_ordinal"
-  fi
   if [ -d "$ENGINE/cuda-backends" ]; then
-    # Keep the primary socket for shim discovery. Use the selected worker to identify its chip.
+    unset GGML_BACKEND_PATH
     manifest="$FW_SOCK.devices"
     if [ -e "$manifest" ]; then
-      if ! gpu_socket=$(awk -v ordinal="$cuda_ordinal" -v primary="$FW_SOCK" '
-        NR == 1 && $0 !~ /^TINYNV_DEVICES_V1 [0-9]+$/ { exit 1 }
+      if ! gpu_sockets=$(awk -v primary="$FW_SOCK" '
+        NR == 1 { if ($0 !~ /^TINYNV_DEVICES_V1 [0-9]+$/) exit 1; next }
         NR == 2 && $0 != primary { exit 1 }
-        NR == ordinal + 2 && /^\// { print; exit }
-      ' "$manifest") || [ -z "$gpu_socket" ]; then
-        echo "llama-server-mc: CUDA$cuda_ordinal is not listed in $manifest" >&2
+        $0 !~ /^\// || seen[$0]++ { exit 1 }
+        { print }
+        END { if (NR < 2 || NR > 17) exit 1 }
+      ' "$manifest"); then
+        echo "llama-server-mc: invalid CUDA device list at $manifest" >&2
         exit 1
       fi
-    elif [ "$cuda_ordinal" = 0 ]; then
-      gpu_socket=$FW_SOCK
     else
-      echo "llama-server-mc: CUDA$cuda_ordinal requires the firmware device list at $manifest" >&2
-      exit 1
+      gpu_sockets=$FW_SOCK
     fi
-    if ! status=$("$FW_SERVER" --status --sock "$gpu_socket" --power-get --json); then
-      echo "llama-server-mc: could not identify CUDA$cuda_ordinal through $gpu_socket" >&2
-      exit 1
+
+    if [ "$list_devices" = 1 ]; then
+      cuda_ordinals=$(printf '%s\n' "$gpu_sockets" | awk '{ print NR - 1 }' | paste -sd ' ' -)
     fi
-    chip=$(printf '%s\n' "$status" | sed -n 's/.*"chip"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | tr '[:lower:]' '[:upper:]')
-    case "$chip" in
-      GA1*) cuda_target=sm_86 ;;
-      AD1*) cuda_target=sm_89 ;;
-      GB2*) cuda_target=sm_120a ;;
-      *) echo "llama-server-mc: unsupported NVIDIA chip on CUDA$cuda_ordinal: $chip" >&2; exit 1 ;;
+
+    loaded_ordinals=
+    for cuda_ordinal in $cuda_ordinals; do
+      gpu_socket=$(printf '%s\n' "$gpu_sockets" | awk -v ordinal="$cuda_ordinal" 'NR == ordinal + 1 { print; exit }')
+      if [ -z "$gpu_socket" ]; then
+        echo "llama-server-mc: CUDA$cuda_ordinal is not listed by the firmware service" >&2
+        exit 1
+      fi
+      if ! status=$("$FW_SERVER" --status --sock "$gpu_socket" --power-get --json); then
+        echo "llama-server-mc: could not identify CUDA$cuda_ordinal through $gpu_socket" >&2
+        exit 1
+      fi
+      chip=$(printf '%s\n' "$status" | sed -n 's/.*"chip"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | tr '[:lower:]' '[:upper:]')
+      case "$chip" in
+        GA1*) cuda_target=sm_86 ;;
+        AD1*) cuda_target=sm_89 ;;
+        GB2*) cuda_target=sm_120a ;;
+        *) echo "llama-server-mc: unsupported NVIDIA chip on CUDA$cuda_ordinal: $chip" >&2; exit 1 ;;
+      esac
+      backend="$ENGINE/cuda-backends/$cuda_target/libggml-cuda.so"
+      if [ ! -r "$backend" ]; then
+        echo "llama-server-mc: missing backend $backend for CUDA$cuda_ordinal" >&2
+        [ "$list_devices" = 1 ] && continue
+        exit 1
+      fi
+      export "GGML_MACUDA_BACKEND_$cuda_ordinal=$backend"
+      loaded_ordinals="${loaded_ordinals:+$loaded_ordinals }$cuda_ordinal"
+      log "selected CUDA backend $cuda_target for $chip (CUDA$cuda_ordinal via $gpu_socket)"
+    done
+    export GGML_MACUDA_DEVICES="$loaded_ordinals"
+  else
+    case "$cuda_ordinals" in
+      *" "*)
+        echo "llama-server-mc: this engine bundle needs per-architecture CUDA plugins for multiple cards" >&2
+        exit 1
+        ;;
     esac
-    backend="$ENGINE/cuda-backends/$cuda_target/libggml-cuda.so"
-    [ -r "$backend" ] || { echo "llama-server-mc: missing backend $backend" >&2; exit 1; }
-    export GGML_BACKEND_PATH="$backend"
-    log "selected CUDA backend $cuda_target for $chip (CUDA$cuda_ordinal via $gpu_socket)"
+    if [ "$list_devices" = 0 ]; then
+      export TINYNV_CUDA_ORDINAL="$cuda_ordinals"
+    fi
   fi
   log "running (fw): $ENGINE/llama-server $*"
 else
