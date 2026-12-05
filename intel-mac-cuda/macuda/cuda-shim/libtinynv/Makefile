@@ -14,7 +14,7 @@ CFLAGS  += -isysroot $(SDK)
 endif
 # absolute, from the source tree: a relative firmware path finds the images from one directory and not from another,
 # which turns a missing fetch into a test that passes without testing anything
-CFLAGS  += -DTINYNV_FW_DEFAULT_DIR=\"$(abspath third_party/firmware)\"
+CFLAGS  += '-DTINYNV_FW_DEFAULT_DIR="$(abspath third_party/firmware)"'
 BUILD   := build
 # track header dependencies. without this a change to a struct in a header rebuilds only the .c files that were edited,
 # and the rest of the library keeps the old layout: the two halves then disagree about where a field is, which shows up

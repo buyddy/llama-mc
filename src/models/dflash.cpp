@@ -399,8 +399,11 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
     feats = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, feats, n_embd, n_target, n_tokens), 1, 0, 2, 3));
     cb(feats, "inp_target_features", -1);
 
+    // Fold channels and tokens together to keep CUDA graph capture on the single GEMM path.
+    feats = ggml_reshape_2d(ctx0, feats, n_target, n_embd*n_tokens);
     const auto build_mix = [&](ggml_tensor * mix, ggml_tensor * norm, int il) {
-        ggml_tensor * cur = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, mix, feats), n_embd, n_tokens);
+        ggml_tensor * cur = ggml_mul_mat(ctx0, mix, feats);
+        cur = ggml_reshape_2d(ctx0, cur, n_embd, n_tokens);
         return build_norm(cur, norm, nullptr, LLM_NORM_RMS, il);
     };
 

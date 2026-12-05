@@ -13,6 +13,7 @@
 // replay - which on 2026-09-19 rendered every stable-diffusion image blank, because sd's text encoder and
 // diffusion model are mostly unquantized matmuls and all of them arrive here rather than through libtinycudart.
 extern int tinycudart_capturing_nv(tinynv_stream_t s);
+extern int tinycudart_capture_refuse(void);
 extern int tinycudart_capture_launch(tinynv_kernel_t k, const char *name, unsigned gx, unsigned gy, unsigned gz,
                                      unsigned bx, unsigned by, unsigned bz, unsigned smem, const void *params, size_t plen);
 static tinynv_status_t blas_launch(tinynv_stream_t s, tinynv_kernel_t k, const char *name, unsigned gx, unsigned gy,
@@ -150,7 +151,7 @@ static cublasStatus_t launch_gemm_tc(struct tinyblas_handle* h, cublasOperation_
     long long blocks128 = (long long)((m+127)/128) * ((n+127)/128) * batch;
     int small = blocks128 < 2LL * 170;
     int S = (small && h && splitk_enabled()) ? tinycublas_splitk_plan(m, n, k, batch) : 1;
-    if (S > 1 && splitk_workspace(h)) S = 1;   // the workspace, at this handle's first splitting GEMM; refused = no split
+    if (S > 1 && ((!h->ws && tinycudart_capturing_nv(h->stream)) || splitk_workspace(h))) S = 1;   // the workspace, at this handle's first splitting GEMM; refused = no split
     if (S > 1) {
       tinynv_kernel_t kk = tinycublas_kernel(tc2k_names[in_dtype==2?1:0][oa*2+ob]);
       if (!kk) return CUBLAS_STATUS_NOT_INITIALIZED;
@@ -167,7 +168,7 @@ static cublasStatus_t launch_gemm_tc(struct tinyblas_handle* h, cublasOperation_
       static int said; if (!said++) fprintf(stderr,"[tinycublas] split-K ON (TINYCUBLAS_SPLITK=1): first %s m=%d n=%d k=%d batch=%d S=%d grid=(%u,%u,%u)\n",kname,m,n,k,batch,S,gx,gy,gz);
       if (tinycudart_trace()) fprintf(stderr,"[trace] launch %s grid=(%u,%u,%u) block=(128,1,1) m=%d n=%d k=%d out=%d S=%d\n",kname,gx,gy,gz,m,n,k,out_dtype,S);
       tinycudart_count_launch(kname); double t0=tinycudart_now_ns();
-      tinynv_status_t st = tinynv_launch(h->stream, kk, gx,gy,gz, 128,1,1, 0, &q2, sizeof(q2));
+      tinynv_status_t st = blas_launch(h->stream, kk, kname, gx,gy,gz, 128,1,1, &q2, sizeof(q2));
       tinycudart_time_launch(kname, tinycudart_now_ns()-t0);
       return st==TINYNV_OK ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_EXECUTION_FAILED;
     }
@@ -292,8 +293,10 @@ cublasStatus_t cublasSgemmStridedBatched(cublasHandle_t h, cublasOperation_t ta,
 static cublasStatus_t batched(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,int n,int k, float alpha,
     const void* const* Ad,int lda, const void* const* Bd,int ldb, float beta, void* const* Cd,int ldc, int batch, int in, int out){
   if (batch<=0) return CUBLAS_STATUS_SUCCESS;
+  tinynv_stream_t s=((struct tinyblas_handle*)h)->stream;
+  if (tinycudart_capturing_nv(s)){ tinycudart_capture_refuse(); return CUBLAS_STATUS_EXECUTION_FAILED; }
   void **A=malloc(sizeof(void*)*batch), **B=malloc(sizeof(void*)*batch), **C=malloc(sizeof(void*)*batch);
-  tinynv_stream_t s=((struct tinyblas_handle*)h)->stream; cublasStatus_t rc=CUBLAS_STATUS_EXECUTION_FAILED;
+  cublasStatus_t rc=CUBLAS_STATUS_EXECUTION_FAILED;
   if (tinynv_memcpy_dtoh(s,A,(tinynv_devptr_t)Ad,sizeof(void*)*batch)==TINYNV_OK && tinynv_memcpy_dtoh(s,B,(tinynv_devptr_t)Bd,sizeof(void*)*batch)==TINYNV_OK
       && tinynv_memcpy_dtoh(s,C,(tinynv_devptr_t)Cd,sizeof(void*)*batch)==TINYNV_OK && tinynv_stream_sync(s)==TINYNV_OK){
     rc=CUBLAS_STATUS_SUCCESS;
@@ -318,6 +321,7 @@ cublasStatus_t cublasStrsmBatched(cublasHandle_t h, cublasSideMode_t side, cubla
   tinynv_kernel_t kern=tinycublas_kernel("tinyblas_trsm_rupn_f32"); if (!kern) return CUBLAS_STATUS_NOT_INITIALIZED;
   if (batch<=0) return CUBLAS_STATUS_SUCCESS;
   tinynv_stream_t s=((struct tinyblas_handle*)h)->stream;
+  if (tinycudart_capturing_nv(s)){ tinycudart_capture_refuse(); return CUBLAS_STATUS_EXECUTION_FAILED; }
   void **Ah=malloc(sizeof(void*)*batch), **Bh=malloc(sizeof(void*)*batch); cublasStatus_t rc=CUBLAS_STATUS_EXECUTION_FAILED;
   if (tinynv_memcpy_dtoh(s,Ah,(tinynv_devptr_t)A,sizeof(void*)*batch)==TINYNV_OK && tinynv_memcpy_dtoh(s,Bh,(tinynv_devptr_t)B,sizeof(void*)*batch)==TINYNV_OK && tinynv_stream_sync(s)==TINYNV_OK){
     rc=CUBLAS_STATUS_SUCCESS;
